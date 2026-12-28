@@ -1,0 +1,12 @@
+{
+  "name": "goalsafe",
+  "version": "0.1.0",
+  "private": true,
+  "engines": {
+    "node": ">=22"
+  },
+  "dependencies": {
+    "ethers": "6.16.0",
+    "viem": "2.49.3"
+  }
+}
