@@ -41,6 +41,8 @@ _REASONS = frozenset(
         "receipt_or_poststate_unverified",
         "capped_validation_failed",
         "capped_signer_unsupported",
+        "topup_settlement_unavailable",
+        "topup_signer_unsupported",
         "capital_return_price_unverified",
         "capital_review",
     }
@@ -174,6 +176,10 @@ def _result(value):
     digest = value.get("tx_hash")
     if isinstance(digest, str) and re.fullmatch(r"0x[0-9a-f]{64}", digest):
         result["tx_hash"] = digest
+    if 'topup_diagnostics' in value:
+        import topup
+
+        result['topup_diagnostics'] = topup.public_diagnostics(value['topup_diagnostics'])
     if "service_observation" in value:
         result["service_observation"] = _service_result(value["service_observation"])
     return result

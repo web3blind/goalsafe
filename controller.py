@@ -400,7 +400,7 @@ def _recover(path, db, row, manager, operator, rpc):
     intent = json.loads(payload)
     m, tx = intent["mandate"], intent["transaction"]
     try:
-        if m.get("action") in {"CLAIM", "RECENTER"}:
+        if m.get("action") in {"CLAIM", "RECENTER", "TOPUP"}:
             from service_reconciliation import verify
 
             verified = verify(
@@ -686,7 +686,7 @@ def _gate(
     if fee_budget.quantity(rpc("eth_chainId", [])) != 8453:
         raise ValueError("wrong chain")
     _nonce(rpc, operator, tx["nonce"])
-    service = mandate["action"] in {"CLAIM", "RECENTER"}
+    service = mandate["action"] in {"CLAIM", "RECENTER", "TOPUP"}
     if service:
         from service_mandate import execution_cost
         from service_mandate import recheck as service_recheck
@@ -703,7 +703,7 @@ def _gate(
             now=_time(clock),
         )
         pools = None
-        if capped_recenter.is_call(candidate['calldata']):
+        if capped_recenter.is_call(candidate['calldata']) or candidate['action']=='TOPUP':
             from service_capital import Capital
 
             if type(getattr(planner, 'capital', None)) is not Capital:
@@ -1092,11 +1092,17 @@ def _admit(
     )
 
 
-def _require_signer_support(candidate, transaction, *, bounded_move=None,
+def _require_signer_support(candidate, transaction, *, bounded_move=None, topup_policy=None,
                             manager=None, operator=None):
     """Only a fully revalidated, exact bounded-move policy can cross this gate."""
     import capped_recenter
 
+    if candidate.get('action') == 'TOPUP':
+        if candidate['calldata'] != transaction.get('data') or not isinstance(topup_policy,dict):
+            raise ValueError('topup operation mismatch')
+        signer.validate_signing_policy(transaction,approved_transaction=deepcopy(transaction),
+            expected_sender=operator,manager=manager,operation='allocate',action='TOPUP',topup=deepcopy(topup_policy))
+        return
     if capped_recenter.is_call(candidate['calldata']) or capped_recenter.is_call(transaction.get('data')):
         if candidate['action'] != 'RECENTER' or candidate['calldata'] != transaction.get('data'):
             raise ValueError('capped operation mismatch')
@@ -1148,6 +1154,22 @@ def _move_boundary(rpc, safe, latest, operator, tx, mandate, original,
     return final_now
 
 
+def _topup_boundary(rpc,clock,mandate,safe,latest,tx,operator,started):
+    """Native policy checks may be slow: rebind time/pins/nonce before funds."""
+    _stable(rpc,safe,latest)
+    observed=_latest(rpc,clock)
+    if (fee_budget.quantity(observed['number'])<fee_budget.quantity(latest['number'])
+            or fee_budget.quantity(observed['timestamp'])<fee_budget.quantity(latest['timestamp'])):
+        raise ValueError('topup latest regressed at funds boundary')
+    _stable(rpc,latest,observed)
+    _nonce(rpc,operator,tx['nonce'])
+    now=_time(clock);_fresh(mandate,now)
+    if (now<started or now>=mandate['expires_at'] or now-fee_budget.quantity(safe['timestamp'])>300
+            or now-fee_budget.quantity(latest['timestamp'])>60):
+        raise ValueError('topup snapshot expired at funds boundary')
+    return now
+
+
 def _execute(
     path,
     db,
@@ -1171,7 +1193,23 @@ def _execute(
     import capped_recenter
 
     bounded_move = None
-    if capped_recenter.is_call(candidate['calldata']):
+    topup_certificate = None
+    if candidate.get('action')=='TOPUP':
+        try:
+            from live_runner import topup_policy
+            import bounded_signing
+
+            mandate['topup_signing']=dict(deepcopy(mandate['topup_signing_base']),
+                max_gas=str(fees.gas),max_fee=str(fees.max_fee),max_priority=str(fees.priority),
+                costs=bounded_signing.costs(fees=fees,quote=quote,mandate=mandate,
+                    capital=planner.capital,eth_price_usd=value['assets']['ETH']['price_usd']))
+            topup_certificate=topup_policy(candidate,mandate,manager,operator)
+            _require_signer_support(candidate,tx,topup_policy=topup_certificate,manager=manager,operator=operator)
+            timestamp=_topup_boundary(rpc,clock,mandate,safe,latest,tx,operator,timestamp)
+            mandate['topup_policy']=deepcopy(topup_certificate)
+        except (ValueError,TypeError,KeyError,AttributeError,ImportError):
+            return {'status':'HOLD','reason':'topup_signer_unsupported'}
+    elif capped_recenter.is_call(candidate['calldata']):
         try:
             bounded_move, timestamp = _move_policy(candidate=candidate, mandate=mandate,
                 planner=planner, rpc=rpc, safe=safe, latest=latest, manager=manager,
@@ -1183,7 +1221,8 @@ def _execute(
         try:
             _require_signer_support(candidate, tx)
         except ValueError:
-            return {'status': 'HOLD', 'reason': 'capped_signer_unsupported'}
+            reason = 'topup_settlement_unavailable' if candidate.get('action') == 'TOPUP' else 'capped_signer_unsupported'
+            return {'status': 'HOLD', 'reason': reason}
     payload = json.dumps(
         {"mandate": mandate, "transaction": tx}, sort_keys=True, allow_nan=False
     )
@@ -1196,10 +1235,13 @@ def _execute(
         "approved_transaction": deepcopy(tx),
         "expected_sender": operator,
         "manager": manager,
-        "operation": {"OPEN": "allocate", "CLAIM": "claimFees", "RECENTER": "recenter"}[
+        "operation": {"OPEN": "allocate", "TOPUP": "allocate", "CLAIM": "claimFees", "RECENTER": "recenter"}[
             candidate["action"]
         ],
     }
+    if topup_certificate is not None:
+        policy['topup']=deepcopy(topup_certificate)
+        policy['action']='TOPUP'
     if bounded_move is not None:
         policy.update(operation='moveLiquidity', bounded_move=bounded_move)
     try:
@@ -1244,6 +1286,15 @@ def _execute(
             signer.validate_signed_transaction(signed['raw_transaction'], **policy)
             timestamp = _move_boundary(rpc, safe, latest, operator, tx, mandate,
                 planner.capped_original, refreshed, timestamp, clock)
+        if topup_certificate is not None:
+            mandate['topup_signing']['costs']=bounded_signing.costs(fees=fees,quote=quote,
+                mandate=mandate,capital=planner.capital,eth_price_usd=value['assets']['ETH']['price_usd'])
+            refreshed=topup_policy(candidate,mandate,manager,operator)
+            _require_signer_support(candidate,tx,topup_policy=refreshed,manager=manager,operator=operator)
+            policy['topup']=deepcopy(refreshed)
+            signer.validate_signed_transaction(signed['raw_transaction'],**policy)
+            mandate['topup_policy']=deepcopy(refreshed)
+            timestamp=_topup_boundary(rpc,clock,mandate,safe,latest,tx,operator,timestamp)
         # Persist the FINAL refreshed expectation before reservation/transport.
         # The signature is unchanged; only independently rechecked evidence moves.
         payload = json.dumps({'mandate': mandate, 'transaction': tx}, sort_keys=True, allow_nan=False)

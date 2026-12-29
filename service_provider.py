@@ -211,6 +211,10 @@ class ServiceProvider:
             )
             error = body['error'] if isinstance(body['error'], dict) else {}
             rejected = error.get('data')
+            import topup
+
+            if topup.off_reference_rpc_error(method, params, error):
+                raise ValueError('SERVICE_TOPUP_POSITION_OFF_REFERENCE')
             if (method in {'eth_call', 'eth_estimateGas'} and code == 3
                     and isinstance(rejected, str)
                     and re.fullmatch(r'0x[0-9a-fA-F]{72}', rejected)
@@ -353,6 +357,12 @@ class ServiceProvider:
             self._canonical(head)
             require(0 <= self.clock() - now <= 60, "SERVICE_EVIDENCE_STALE")
             return result
+        import topup
+
+        if topup.is_call(calldata):
+            import topup_evidence
+
+            return topup_evidence.collect(self,manager,operator,head,now,calldata,inv,value,read)
         salt = (
             "0x" + calldata[10:74]
             if calldata is not None
@@ -683,7 +693,10 @@ class ServiceProvider:
 
         import capped_recenter
 
+        import topup
+
         capped = capped_recenter.is_call(calldata)
+        topping = topup.is_call(calldata)
         prior = prior or [row]
         if capped:
             # Full burn removes the source before the one leg is reopened.
@@ -710,7 +723,7 @@ class ServiceProvider:
                 calls.append(
                     view(self.manager, "positionOf(bytes32)", int(sibling["salt"], 16))
                 )
-        swap_call = capped
+        swap_call = capped or topping
         if swap_call:
             calls.append({"from": self.operator, "to": depth.MANAGER,
                 "data": depth.state_data(row), "gas": hex(GAS_LIMIT), "value": "0x0"})
@@ -795,6 +808,9 @@ class ServiceProvider:
                 rec._unchanged_positions([sibling], [item])
                 positions.append(item)
                 index += 1
+        if topping:
+            keyed = {p['salt']:p for p in positions}
+            positions = [keyed[p['salt']] for p in prior]
         return {
             "source": "pinned_stateful_simulation",
             "success": True,
@@ -806,7 +822,7 @@ class ServiceProvider:
             "balances": balances,
             "simulated_block": block["number"],
             "simulated_timestamp": block["timestamp"],
-            **({"open_salts": [p["salt"] for p in prior]} if capped else {}),
+            **({"open_salts": [p["salt"] for p in prior]} if capped or topping else {}),
             **({"logs": deepcopy(outcomes[0]["logs"]),
                 "pool_poststate": depth.decode_state(outcomes[-1]["returnData"], row["fee"])} if swap_call else {}),
         }, fee_budget.quantity(outcomes[0]["gasUsed"])
@@ -875,6 +891,7 @@ class ServiceProvider:
             "source": "pinned_in_range_fee_growth",
             "range": band,
             "samples": [],
+            "reference_liquidity": int(row["liquidity"]),
             "pool_id": pool["pool_id"],
             "block_hash": heads[-1]["hash"],
         }

@@ -24,6 +24,10 @@ def main():
         if suite.countTestCases() != 14:
             raise RuntimeError("incomplete journey suite")
         suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(RebalanceFeasibility))
+        from test_fd import FinanceJourney
+        suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(FinanceJourney))
+        if suite.countTestCases() != 27:
+            raise RuntimeError("incomplete portfolio or top-up scenarios")
         result = unittest.TextTestRunner(verbosity=2).run(suite)
         return int(not result.wasSuccessful() or bool(result.skipped))
 

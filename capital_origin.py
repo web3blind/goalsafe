@@ -286,6 +286,7 @@ class JournalSource:
             parent_positions=self._inventory(manager,header(h-1),rpc)['positions']
             rec._unchanged_positions(ledger_positions,parent_positions)
             post=self._inventory(manager,header(h),rpc)
+            topup_actual=None
             if success == 0:
                 require(receipt['logs']==[] and net==0, 'revert emitted logs or changed USDC')
                 rec._unchanged_positions(parent_positions,post['positions'])
@@ -308,6 +309,24 @@ class JournalSource:
                 open_funding.append(self._open_funding(receipt,manager,m['approved_leg'],target[0],-net))
                 basis[target[0]['salt']]=open_funding[-1]['minted_usdc_raw']
                 budget+=net; open_spends.append(-net); opens+=1
+            elif m['action']=='TOPUP':
+                import topup
+                import topup_settlement
+
+                require(principal==0 and 1<=opens<=2 and m['calldata']==saved['data'],
+                    'TOPUP cannot enroll external principal or change signed calldata')
+                candidate={'action':'TOPUP','calldata':saved['data'],'principal':0}
+                plan=topup.decode(candidate,{'positions':m['prior_positions'],'block':h-1,
+                    'block_hash':header(h-1)['hash']},manager,operator)
+                topup.capital_bound(plan,budget)
+                topup_actual=topup_settlement.reconstruct(m,receipt,manager,header(h),header(h-1),rpc,post)
+                require(topup_actual['balances'][rec.USDC]-topup_actual['balances_before'][rec.USDC]==net,
+                    'topup actual USDC mismatch')
+                if 'actual_service' in intent:
+                    require(intent['actual_service']==topup_actual,'saved topup actual mismatch')
+                require(plan.salt in basis,'TOPUP incumbent basis missing')
+                budget-=topup_actual['gross_usdc_debit_raw']
+                basis[plan.salt]+=topup_actual['minted_usdc_raw']
             elif m['action']=='CLAIM':
                 require(principal==0 and net>=0, 'CLAIM cannot spend principal')
                 self._claim(receipt,m,saved['data'],manager,header(h),header(h-1),rpc,net)
@@ -335,6 +354,8 @@ class JournalSource:
                     price_fences.append(result['price_fence'])
             ledger_positions=post['positions']
             transitions.append({'digest':digest,'action':m['action'],'usdc_net_raw':net})
+            if topup_actual is not None:
+                transitions[-1]['actual_service']=topup_actual
             if success == 0:
                 transitions[-1]['success'] = False
             fees.append(actual); selected.append(digest)

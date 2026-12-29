@@ -64,6 +64,8 @@ WHY = {
         "Текущий мандат: до $40 на пару и $50 общего капитала; "
         "эта старая запись не устанавливает текущий отказ."
     ),
+    "topup_signer_unsupported": "Пополнение не подписывали: проверка ограниченной политики подписанта не пройдена.",
+    "topup_settlement_unavailable": "Пополнение не подписывали: не подтверждён отдельный учёт старых комиссий при исполнении.",
     "service_no_candidates": "Нет подходящих вариантов обслуживания позиций. ИИ не запрашивали.",
     "service_rejected": "Ни один вариант обслуживания не прошёл обязательные проверки. ИИ не запрашивали.",
     "service_evidence_unavailable": "Для проверки операций не хватило актуальных данных.",
@@ -187,6 +189,25 @@ def record(db, started, result, codes):
         msg += " " + CHECKS.get(result.get("check_failed"), WHY[reason])
     elif reason in WHY:
         msg += " " + WHY[reason]
+    import topup
+
+    explanations = {
+        'topup_position_off_reference': 'действующий диапазон отклонён oracle (PositionOffReference); диапазон не меняли',
+        'topup_oracle_check_unavailable': 'не удалось проверить oracle для действующего диапазона',
+        'topup_oracle_rejected': 'oracle не разрешил действующий диапазон',
+        'topup_confirmed_capital_required': 'нет подтверждённого свободного капитала USDC',
+        'topup_documented_usdc_exhausted': 'превышен подтверждённый остаток USDC',
+        'topup_incremental_forecast_unknown': 'нет подтверждённого прогноза для прироста ликвидности',
+        'topup_no_incremental_benefit': 'выгода прироста не покрывает полную стоимость',
+        'topup_position_or_portfolio_cap': 'превышается действующий лимит позиции или портфеля',
+        'topup_settlement_fee_schema_unverified': 'не подтверждена схема событий для отдельного учёта старых комиссий',
+        'topup_outside_existing_range': 'цена вне действующего диапазона',
+        'topup_action_cooldown': 'ещё действует интервал между операциями',
+        'topup_portfolio_risk_veto': 'проверка риска не разрешила пополнение',
+        'topup_option_evidence_unavailable': 'не хватает проверяемых данных для этого варианта',
+    }
+    for item in topup.public_diagnostics(result.get('topup_diagnostics', [])):
+        msg += f" Пополнение {item['pair']} не допущено: {explanations[item['reason']]}."
     ai_id = None
     with db:
         db.execute(

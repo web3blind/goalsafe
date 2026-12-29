@@ -17,7 +17,6 @@ MAX_PROMPT = 8192
 
 SYSTEM = (
     "LP selector. Return JSON only: nonce (copy), choice, reason. "
-    "For features.options add index: exact option index, or null for HOLD. "
     "Choose one option/action, or legacy features.action. Never invent or resize. "
     "Action reasons: RISK_OK, ECONOMICS_OK, MARKET_CALM. HOLD reasons: RISK_HIGH, "
     "RISK_UNKNOWN, ECONOMICS_BAD, MARKET_UNSTABLE, MANDATE_STALE, MANDATE_INCOMPLETE, ERROR. "
@@ -27,12 +26,44 @@ SYSTEM = (
 )
 
 
+def selection_menu(options):
+    """Exact response tokens bound to original indices, never parsed as numbers.
+
+    A single option needs only its action. Multiple options get unique tokens;
+    their order matches the transmitted rows, including sparse original indices.
+    """
+    if not isinstance(options, list) or not 1 <= len(options) <= 12:
+        raise ValueError("bounded options required")
+    indices = [o.get("index") for o in options]
+    if (any(type(i) is not int or not 0 <= i < 128 for i in indices)
+            or indices != sorted(set(indices))):
+        raise ValueError("option order")
+    actions = ("OPEN", "CLAIM", "RECENTER", "TOPUP")
+    result = {}
+    for row, option in enumerate(options):
+        action, index = option.get("action"), option["index"]
+        if type(action) is not str or action not in actions:
+            raise ValueError("option action")
+        if action == 'TOPUP':
+            size = option.get('size', {})
+            gross = size.get('topup_gross_usdc')
+            if (type(gross) not in (int, float) or not 0 < gross <= 50
+                    or size.get('new_principal_usdc') != 0
+                    or any(size.get(k) is None for k in ('swap_usdc', 'swap_min_raw',
+                           'allocation_target_usd', 'allocation_old_usd', 'allocation_sibling_usd', 'allocation_caps_usd'))
+                    or not option.get('economics', {}).get('incremental_forecast_usd')):
+                raise ValueError('incomplete TOPUP')
+        token = action if len(options) == 1 else chr(ord("A") + row)
+        result[token] = (action, index)
+    return result
+
+
 # Selector-only transport schema. Columns broadcast scalars; arrays are indexed
 # by the ORIGINAL option order. Never truncate options or cast unknown to zero.
 SELECTOR_SYSTEM = (
     "Net risk/cost>HOLD;2LP room."
-    "JSON only;exact keys nonce,index,choice,reason;copy nonce."
-    'choice/index:"HOLD"/null|O.action[row]/row;row=0+.'
+    "JSON only;exact keys nonce,choice,reason;copy nonce."
+    'choice="HOLD"|menu[row];menu aligns rows;copy exact token.'
     "reason:act=RISK_OK,ECONOMICS_OK,MARKET_CALM;"
     "HOLD=RISK_{HIGH,UNKNOWN},ECONOMICS_BAD,MARKET_UNSTABLE,MANDATE_{STALE,INCOMPLETE},ERROR."
     "O/D:scalar|[row]|{v,i}=v[i[row]]."
@@ -79,8 +110,8 @@ TEMPORAL_FIELDS = {"life": ("validity",), "proof": ("risk", "fundamentals")}
 
 # Lossless overflow format: no action ordering assumptions or discarded columns.
 FACTORED_SYSTEM = (
-    "JSON only;exact keys nonce,index,choice,reason;copy nonce;"
-    "choice/index:HOLD/null|action/replyIndex[row]|int0+."
+    "JSON only;exact keys nonce,choice,reason;copy nonce;"
+    'choice="HOLD"|menu[row];menu aligns rows;copy exact token.'
     "act:{RISK,ECONOMICS}_OK|MARKET_CALM;HOLD:RISK_{HIGH,UNKNOWN}|ECONOMICS_BAD|"
     "MARKET_UNSTABLE|MANDATE_{STALE,INCOMPLETE}|ERROR."
     "S all;G:CSV/hex/rows."
@@ -199,10 +230,6 @@ def _factored(wire, recent):
     if wire["X"] is not None:
         packed["X"] = [[t, int(ok) if type(ok) is bool else ok, paid] for t, ok, paid in wire["X"]]
     system = FACTORED_SYSTEM
-    if 'replyIndex' not in wire:
-        system = system.replace('replyIndex[row]|', '')
-    else:
-        system = system.replace('replyIndex[row]|int0+', 'replyIndex[row0+]')
     if "unsignedOnly" in wire["O"]:
         system += "mintCapsRaw=token0/1 caps;mintMax$=cap$;" + _selection_scope(wire)
     if "life" in wire["O"]:
@@ -228,15 +255,13 @@ def _factored(wire, recent):
         packed['S'] = [','.join(units.get(k,(k,0))[0] for k in packed['S']),
                        [scaled(k,v) for k,v in packed['S'].items()]]
         system = (
-            'JSON only:nonce=copy,index,choice,reason='
+            'JSON:nonce=copy,choice,reason='
             'RISK_{OK,HIGH,UNKNOWN}|ECONOMICS_{OK,BAD}|MARKET_{CALM,UNSTABLE}|'
             'MANDATE_{STALE,INCOMPLETE}|ERROR;'
-            'choice/index:HOLD/null|action/int0+.'
+            'choice:HOLD|menu[row](exact).'
             'S:CSV/val;F:CSV/hex/flat;risk/cost>HOLD;2LProom;null=?;yield~.'
             'P ETH/USDC/cbBTC;postE18/U6/B8:free;dLo/Hi+tick;dt/ds+tick/at.'
         )
-        if 'replyIndex' in wire:
-            system = system.replace('action/int0+', 'action/replyIndex[row0+]')
         if 'unsignedOnly' in wire['O']:
             system += 'mintCapsRaw:0/1;' + _selection_scope(wire)
         if 'life' in wire['O']:
@@ -274,11 +299,7 @@ def wire_request(prompt):
         relative = all(
             type(o.get("market", {}).get("current_tick")) is int for o in options
         )
-        indices = [o.get("index") for o in options]
-        if any(
-            type(i) is not int or not 0 <= i < 128 for i in indices
-        ) or indices != sorted(set(indices)):
-            raise ValueError("option order")
+        menu = selection_menu(options)
         modern = "as_of" in data["features"]
         fields = dict(OPTION_FIELDS)
         if any("mint_caps_raw" in o.get("size", {}) for o in options):
@@ -289,6 +310,13 @@ def wire_request(prompt):
                            "old$": ("size", "allocation_old_usd"),
                            "sibling$": ("size", "allocation_sibling_usd"),
                            "caps$": ("size", "allocation_caps_usd")})
+        if any(o['action'] == 'TOPUP' for o in options):
+            fields.update({'addForecast$': ('economics', 'incremental_forecast_usd'),
+                           'grossUSDCmax': ('size', 'topup_gross_usdc'),
+                           'target$': ('size', 'allocation_target_usd'),
+                           'old$': ('size', 'allocation_old_usd'),
+                           'sibling$': ('size', 'allocation_sibling_usd'),
+                           'caps$': ('size', 'allocation_caps_usd')})
         if modern:
             fields.update(TEMPORAL_FIELDS)
         columns = {}
@@ -321,6 +349,7 @@ def wire_request(prompt):
         wire = {
             "nonce": data["nonce"],
             "N": len(options),
+            "menu": list(menu) if len(menu) == 1 else "".join(menu),
             "O": columns,
             "P": _short_portfolio(data["features"]["portfolio"]),
             "D": [],
@@ -345,14 +374,6 @@ def wire_request(prompt):
                 if counts[2 * i + j]
             }
         system = SELECTOR_SYSTEM
-        if indices == list(range(len(options))) and all(o.get("action") == "OPEN" for o in options):
-            system = system.replace(
-                "O.action[row]/row;row=0+.",
-                f"OPEN/int[0..{len(options) - 1}].0-based;",
-            )
-        if indices != list(range(len(options))):
-            wire["replyIndex"] = indices
-            system += " Reply index=replyIndex[row] for non-HOLD; rows start at 0."
         # History is newest first. Keep at least the latest decision and fill
         # when available; never remove a live option or a risk field to fit.
         for window in (3, 2, 1, 0):
@@ -390,7 +411,7 @@ def wire_request(prompt):
             del wire["P"]["claimSim$"]
             wire["P"]["fees"] = None
             prompt = json.dumps(_integers(wire), separators=(",", ":"), ensure_ascii=True, allow_nan=False)
-        if "unsignedOnly" in columns:
+        if "unsignedOnly" in columns or "addForecast$" in columns:
             return _factored(wire, recent)
         if not modern:
             return _legacy_selector(wire, columns, system, prompt, options, risk)
@@ -438,8 +459,6 @@ def _legacy_selector(wire, columns, system, prompt, options, risk):
                 if type(columns.get(key)) is bool:
                     columns[key] = int(columns[key])
             system = SELECTOR_SYSTEM.replace("OPEN=gas;", "").replace("JSON only;exact keys ", "JSON only:")
-            if "replyIndex" in wire:
-                system = system.replace("O.action[row]/row;", "O.action[row]/replyIndex[row];")
             prompt = json.dumps(_integers(wire), separators=(",", ":"), allow_nan=False)
     if risk is not None and any(o.get("size", {}).get("risk_left_usd") is not None for o in options):
         wire["P"]["claimSimUsesRisk$"] = _wire_amount(risk)
@@ -497,8 +516,8 @@ def _open_fallback(wire, system, options):
         prompt = json.dumps(_integers(wire), separators=(",", ":"), ensure_ascii=True, allow_nan=False)
     if len(system.encode()) + len(prompt.encode()) > WIRE_BUDGET:
         system = (
-            "JSON only;exact keys nonce,index,choice,reason;copy nonce."
-            'choice/index:"HOLD"/null|OPEN/row;row=0+.'
+            "JSON only;exact keys nonce,choice,reason;copy nonce."
+            'choice="HOLD"|menu[row];menu aligns rows;copy exact token.'
             "reason:OPEN={RISK,ECONOMICS}_OK|MARKET_CALM;"
             "HOLD=RISK_{HIGH,UNKNOWN}|ECONOMICS_BAD|MARKET_UNSTABLE|MANDATE_{STALE,INCOMPLETE}|ERROR."
             "Beat HOLD net of risk/gas;2LP room."
@@ -507,10 +526,6 @@ def _open_fallback(wire, system, options):
             "post free bounds;dt/ds:tLast|tick/at;dLo/Hi+tick."
             "gas only;yield~;null=?"
         )
-        if "replyIndex" in wire:
-            system = system.replace("OPEN/row", "OPEN/replyIndex[row]")
-        else:
-            system = system.replace("OPEN/row;row=0+.", f"OPEN/int[0..{len(options) - 1}].")
     return system, prompt
 
 
@@ -551,8 +566,8 @@ def _mixed_fallback(wire, options):
                      _scale(cell("riskLeft$"), 6), _scale(cell("postUSDC"), 6), _scale(cell("postBTC"), 8)])
     wire.update(R=shared, M=markets, O=rows, claimLoUSD=_column_cell(columns["claimMin$"], len(options) - 1))
     system = (
-        "JSON nonce,index,choice,reason only;copy nonce;"
-        '"HOLD"/null|OPEN/row0+|CLAIM/N-1.'
+        "JSON nonce,choice,reason only;copy nonce;"
+        'choice="HOLD"|menu[row];menu aligns rows;copy exact token.'
         "act:{RISK,ECONOMICS}_OK|MARKET_CALM;"
         "HOLD=RISK_{HIGH,UNKNOWN}|ECONOMICS_BAD|MARKET_UNSTABLE|MANDATE_{STALE,INCOMPLETE}|ERROR."
         "Beat HOLD net risk/gas;2LP room."
@@ -561,9 +576,6 @@ def _mixed_fallback(wire, options):
         "post free;dt/ds:tLast|tick/at;dLo/Hi+tick."
         "OPEN=gas;yield~;null=?"
     )
-    if "replyIndex" in wire:
-        system = system.replace("OPEN/row0+|CLAIM/N-1.",
-                                "OPEN/replyIndex[row]|CLAIM/replyIndex[N-1];row=0+.")
     prompt = json.dumps(_integers(wire), separators=(",", ":"), ensure_ascii=True, allow_nan=False)
     if len(system.encode()) + len(prompt) > WIRE_BUDGET:
         packed = _tight_mixed(system, wire)

@@ -47,8 +47,8 @@ class TransportAdvisor:
         self.case.assertIn('recheck',system)
         self.case.assertNotIn('!exec',system)
         self.case.assertEqual(self.prepared[-1],(system,text))
-        self.selected=wire.get('replyIndex',list(range(wire['N'])))[index]
-        reply={'nonce':wire['nonce'],'index':self.selected,'choice':'RECENTER','reason':'ECONOMICS_OK'}
+        self.selected=json.loads(prompt)['features']['options'][index]['index']
+        reply={'nonce':wire['nonce'],'choice':wire['menu'][index],'reason':'ECONOMICS_OK'}
         def controlled_http(_provider,body):
             body=json.loads(body)
             self.case.assertEqual(body['messages'],[{'role':'system','content':system},{'role':'user','content':text}])

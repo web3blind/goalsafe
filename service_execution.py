@@ -11,6 +11,13 @@ import service_mandate
 import servicing
 
 
+def _diagnosed(result, h):
+    import topup
+
+    rows = topup.public_diagnostics(h.get('topup_diagnostics', []))
+    return dict(result, topup_diagnostics=rows) if rows else result
+
+
 def history(db, observation, manager, operator):
     """Only reconciled action journal and canonical observations feed timing."""
     h = {k: deepcopy(observation[k]) for k in ("inventory", "valuation", "positions")}
@@ -34,7 +41,8 @@ def history(db, observation, manager, operator):
 
 def candidates(manager, operator, *, now, history, read=None, head=None):
     """Return the complete offline service candidate list; no check/AI/execution."""
-    return servicing.options(manager, operator, now=now, history=history, read=read, head=head)
+    return servicing.options(manager, operator, now=now, history=history, read=read, head=head,
+                             diagnostics=history.get('topup_diagnostics'))
 
 
 def _validated(candidate, check, manager, operator, now, h, safe, clock):
@@ -68,6 +76,10 @@ def _validated(candidate, check, manager, operator, now, h, safe, clock):
     }.items():
         if type(m.get(key)) is not type(wanted) or m[key] != wanted:
             raise ValueError("service mandate mismatch")
+    if candidate.get('action')=='TOPUP':
+        plan=service_mandate.decode(candidate,scoped['inventory'],manager,operator)
+        if plan.leg!=m['approved_leg'] or list(plan.words)!=m['expected_service']['topup_words']:
+            raise ValueError('topup parameters not bound')
     import capped_recenter
 
     if capped_recenter.is_call(candidate['calldata']):
@@ -246,6 +258,12 @@ def admit(
             raise
         return {"status": "HOLD", "reason": "service_evidence_unavailable"}
     h.update(pools=e["pools"], policy=e["policy"], risk_stop=e["risk_stop"])
+    h['topup_diagnostics'] = deepcopy(e.get('topup_diagnostics', []))
+    try:
+        h['_topup_controlled_usdc_raw'] = capital.load()['origin']['controlled_usdc_raw']
+    except ValueError:
+        # Failure does not create capital and cannot veto independent CLAIMs.
+        h['_topup_controlled_usdc_raw'] = None
     for position in h["positions"].values():
         position.pop("claim_evidence", None)
     for salt, claim in e["claims"].items():
@@ -277,6 +295,14 @@ def admit(
                          'confirmed capital ceiling': 'capital_limit'}
                 if str(exc) in codes:
                     refusals.add(codes[str(exc)])
+                if candidate.get('action') == 'TOPUP':
+                    import topup
+
+                    reason = str(exc) if str(exc) in topup.DIAGNOSTICS else 'topup_option_evidence_unavailable'
+                    salt = candidate['expected_postconditions']['salt']
+                    priced = next(r for r in h['valuation']['positions'] if r['salt'] == salt)
+                    h['topup_diagnostics'].append({'action': 'TOPUP', 'pair': '/'.join(priced['symbols']),
+                                                   'reason': reason})
                 # A failed independent admission removes this option, never
                 # authorizes it or prevents checking the other pair/action.
                 continue
@@ -293,16 +319,16 @@ def admit(
         )
         if selected is None:
             if not offered and refusals:
-                return {'status': 'HOLD', 'reason': 'service_rejected',
-                        'check_failed': sorted(refusals)}
+                return _diagnosed({'status': 'HOLD', 'reason': 'service_rejected',
+                                   'check_failed': sorted(refusals)}, h)
             # The controller may still have independently admitted OPENs.
             if not offered and getattr(select, "empty_menu", False) is True:
                 reason = "service_rejected" if planned else "service_no_candidates"
-                return {"status": "HOLD", "reason": reason}
+                return _diagnosed({"status": "HOLD", "reason": reason}, h)
             local = getattr(select, "refusal_reason", None)
             if local in ("ai_window_expired", "ai_sources_stale", "ai_clock_invalid"):
-                return {"status": "HOLD", "reason": local}
-            return {"status": "HOLD", "reason": "ai_hold"}
+                return _diagnosed({"status": "HOLD", "reason": local}, h)
+            return _diagnosed({"status": "HOLD", "reason": "ai_hold"}, h)
         matches = [i for i, c in enumerate(offered) if _same(c, selected)]
         if len(matches) != 1:
             raise ValueError("selected service option is not bound to admission")
@@ -357,7 +383,7 @@ def admit(
             pools=h["pools"],
             report=report,
         ):
-            return {"status": "HOLD", "reason": "ai_hold"}
+            return _diagnosed({"status": "HOLD", "reason": "ai_hold"}, h)
     # Keep original authority separate from the final gate's refreshed outcome.
     planner.capped_original = deepcopy(m)
     planner.capped_history = deepcopy(h)
@@ -377,7 +403,7 @@ def admit(
         candidate,
         h["valuation"],
     )
-    return controller._execute(
+    result = controller._execute(
         path,
         db,
         manager,
@@ -397,3 +423,4 @@ def admit(
         h["valuation"],
         timestamp,
     )
+    return _diagnosed(result, h)

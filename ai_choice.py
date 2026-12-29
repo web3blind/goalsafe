@@ -10,7 +10,7 @@ from itertools import pairwise
 
 import outcome
 import planning_menu
-from ai_client import TIMEOUT, ProviderFailure
+from ai_client import TIMEOUT, ProviderFailure, selection_menu
 
 # Persist only this vocabulary, never exception strings or provider output.
 PROVIDER_FAILURES = frozenset((
@@ -62,24 +62,33 @@ def _failed_attempt(db, attempt, error):
             pass
 
 
-def _reply(raw, nonce, *, selector=False):
+def _reply(raw, nonce, *, selector=False, options=None):
     if not isinstance(raw, str) or len(raw) > MAX_REPLY:
         raise _ReplyFailure("schema")
     try:
         data = _strict_loads(raw)
     except ValueError:
         raise _ReplyFailure("json") from None
-    keys = {"nonce", "choice", "reason"} | ({"index"} if selector else set())
+    keys = {"nonce", "choice", "reason"}
     if not isinstance(data, dict) or set(data) != keys:
         raise _ReplyFailure("schema")
-    if data["nonce"] != nonce:
+    if type(data["nonce"]) is not str or data["nonce"] != nonce:
         raise _ReplyFailure("nonce")
     choice, reason = data["choice"], data["reason"]
+    index = None
+    if selector:
+        menu = selection_menu(options)
+        if type(choice) is not str or (choice != "HOLD" and choice not in menu):
+            raise _ReplyFailure("index")
+        if choice != "HOLD":
+            choice, index = menu[choice]
     if (type(choice) is not str or type(reason) is not str
+            or (not selector and choice == "TOPUP")
             or choice not in CHOICES or reason not in REASONS
             or choice not in REASONS[reason]):
         raise _ReplyFailure("reason")
-    return data
+    # Resolve action and original index together, only from an exact menu token.
+    return dict(data, choice=choice, index=index) if selector else data
 
 HOUR = 3600
 DAY = 86400
@@ -92,16 +101,16 @@ MAX_OPTIONS = 12
 MAX_REPLY = 4096
 MAX_AGE = 8
 
-CHOICES = ("HOLD", "OPEN", "CLAIM", "RECENTER")
+CHOICES = ("HOLD", "OPEN", "CLAIM", "RECENTER", "TOPUP")
 
 REASONS = {
-    "RISK_OK": ("OPEN", "CLAIM", "RECENTER"),
+    "RISK_OK": ("OPEN", "CLAIM", "RECENTER", "TOPUP"),
     "RISK_HIGH": ("HOLD",),
     "RISK_UNKNOWN": ("HOLD",),
     "ECONOMICS_BAD": ("HOLD",),
-    "ECONOMICS_OK": ("OPEN", "CLAIM", "RECENTER"),
+    "ECONOMICS_OK": ("OPEN", "CLAIM", "RECENTER", "TOPUP"),
     "MARKET_UNSTABLE": ("HOLD",),
-    "MARKET_CALM": ("OPEN", "CLAIM", "RECENTER"),
+    "MARKET_CALM": ("OPEN", "CLAIM", "RECENTER", "TOPUP"),
     "MANDATE_STALE": ("HOLD",),
     "MANDATE_INCOMPLETE": ("HOLD",),
     "ERROR": ("HOLD",),
@@ -247,8 +256,25 @@ def _features(candidate, value, mandate, pools, report):
     }
     if action == "OPEN":
         economics["cost_scope"] = "gas_only"
+    if action == "TOPUP":
+        from decimal import ROUND_DOWN, ROUND_UP
+        econ = candidate["economics"]
+        if (econ["incumbent_carry_counted_usd"] != "0" or econ["forecast_not_earnings"] is not True
+                or "allocation" not in candidate):
+            raise ValueError("topup basis")
+        extra, estimate, bound = (Decimal(str(x)) for x in (
+            econ["incremental_forecast_usd"], econ["cost_upper_usd"], mandate["total_cost_upper_usd"]))
+        if not (0 < estimate <= Decimal('.01') and 0 < bound <= Decimal('.01') and 0 < extra <= 1000):
+            raise ValueError("topup economics")
+        unit = Decimal('0.00000001')
+        low = extra.quantize(unit, rounding=ROUND_DOWN)
+        high = max(estimate, bound).quantize(unit, rounding=ROUND_UP)
+        if low <= high:
+            raise ValueError('topup benefit')
+        market.pop('fee_yield_per_day', None)
+        economics = {'cost_upper_usd': str(high), 'incremental_forecast_usd': str(low)}
     if action == "CLAIM":
-        from decimal import ROUND_DOWN, ROUND_UP, Decimal
+        from decimal import ROUND_DOWN, ROUND_UP
 
         market.pop("fee_yield_per_day")
         fees = Decimal(str(mandate["claim_min_usd"]))
@@ -691,7 +717,8 @@ def _size(candidate, mandate, *, research_only=False):
                 # Scope of the AI proposal, never a signer authorization.
                 "unsigned_only": research_only or mandate.get("execution_authorized") is False}
                if "mint_cap0_raw" in exp else {})}
-           if action == "RECENTER" and exp.get("swap_amount_in") else {}),
+           if action in ("RECENTER", "TOPUP") and exp.get("swap_amount_in") else {}),
+        **({"topup_gross_usdc": _scaled(exp["max_usdc_debit_raw"], 6)} if action == "TOPUP" else {}),
     }
 
 
@@ -782,7 +809,9 @@ def choose(db, candidates, value, mandate, advisor, clock, *, pools=(), report=N
     Caller still owns full mandate verification, serialization and execution guards.
     Admitted calls share permit's durable quotas, including failed API attempts.
     Secret-free provider preflight refusals are labelled but consume no quota.
-    Reply keys: nonce, choice, reason, index (zero-based int; null ONLY for HOLD).
+    Reply keys: nonce, choice, reason. Choice is HOLD or one exact menu token;
+    a sole option uses its action without a number. The original index and
+    action are resolved together locally, never independently supplied by AI.
     Generic oversized sets fail closed. Allocation menus of up to 128 inputs
     are planned to a bounded representative set before transport (never resized).
     Both pairs/directions and any CLAIM comparator must survive or selection
@@ -933,7 +962,9 @@ def choose(db, candidates, value, mandate, advisor, clock, *, pools=(), report=N
         # History is context, NOT part of the dedup fingerprint: our own attempt
         # must not turn an otherwise identical portfolio into a new paid request.
         prompt_features = {k: v for k, v in features.items() if k != 'menu_audit'}
-        prompt = _canon({"nonce": nonce, "features": prompt_features, "history": history})
+        tokens = selection_menu(options)
+        prompt = _canon({"nonce": nonce, "features": prompt_features, "history": history,
+                         "menu": list(tokens) if len(tokens) == 1 else "".join(tokens)})
         if len(prompt.encode("utf-8")) > MAX_SELECTOR_PROMPT:
             if isinstance(report, dict):
                 report["ai_local_refusal"] = "selector_context"
@@ -963,7 +994,7 @@ def choose(db, candidates, value, mandate, advisor, clock, *, pools=(), report=N
         _log(db, now, nonce, dict(features, failure_stage="interrupted"), "HOLD", "ERROR", False)
         _commit(db)
         attempt = (nonce, features)
-        data = _reply(advisor(prompt), nonce, selector=True)
+        data = _reply(advisor(prompt), nonce, selector=True, options=options)
         choice, reason, index = data["choice"], data["reason"], data["index"]
         if (
             candidates != bound_candidates

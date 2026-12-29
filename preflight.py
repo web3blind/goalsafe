@@ -73,6 +73,7 @@ class PublicRPC:
         key = json.dumps([method, params], sort_keys=True)
         if immutable and key in self.cache:
             return deepcopy(self.cache[key])
+        off_reference = False
         for url in risk_evidence.BASE_RPCS:
             try:
                 response = self.session.post(
@@ -84,6 +85,12 @@ class PublicRPC:
                 if response.status_code != 200:
                     raise ValueError("RPC_HTTP_STATUS")
                 body = response.json()
+                import topup
+
+                if (isinstance(body, dict) and body.get('jsonrpc') == '2.0'
+                        and type(body.get('id')) is int and body['id'] == 1
+                        and topup.off_reference_rpc_error(method, params, body.get('error'))):
+                    off_reference = True
                 if (body.get("jsonrpc") != "2.0" or type(body.get("id")) is not int
                         or body["id"] != 1 or "error" in body or "result" not in body):
                     raise ValueError("RPC_INVALID_RESPONSE")
@@ -91,6 +98,8 @@ class PublicRPC:
             except (requests.RequestException, ValueError, TypeError) as exc:
                 self.failures.append({"method": method, "error": type(exc).__name__})
                 continue
+            if off_reference:
+                raise ValueError('TOPUP_POSITION_OFF_REFERENCE')
             if method == "eth_getBlockByNumber" and params == ["safe", False]:
                 if url == risk_evidence.BASE_RPCS[0]:
                     recovered = risk_evidence.recover_lagged_safe(
@@ -102,6 +111,8 @@ class PublicRPC:
             if immutable:
                 self.cache[key] = deepcopy(result)
             return result
+        if off_reference:
+            raise ValueError('TOPUP_POSITION_OFF_REFERENCE')
         raise ValueError("PUBLIC_RPC_UNAVAILABLE")
 
     def refresh_observer_safe(self):

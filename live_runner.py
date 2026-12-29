@@ -83,6 +83,31 @@ def check_db(db):
         conn.execute("select digest,nonce,paid from orders limit 1")
 
 
+def topup_policy(candidate, mandate, manager, operator):
+    """One shared adapter seam; never derive a permit from model-only fields."""
+    from copy import deepcopy
+    import bounded_topup
+    import topup
+
+    if (candidate.get('action')!='TOPUP' or mandate.get('action')!='TOPUP'
+            or mandate.get('manager')!=manager or mandate.get('operator')!=operator
+            or mandate.get('calldata')!=candidate.get('calldata')):
+        raise ValueError('topup signing authority mismatch')
+    plan=topup.decode(candidate,{'positions':mandate['prior_positions'],
+        'block':candidate['block'],'block_hash':candidate['block_hash']},manager,operator)
+    if (plan.leg!=mandate['approved_leg'] or list(plan.words)!=mandate['expected_service']['topup_words']
+            or candidate['allocation']!=mandate['allocation']
+            or candidate['expected_postconditions']!=mandate['allocation_display']
+            or candidate['economics']!=mandate['topup_economics']):
+        raise ValueError('topup signing candidate changed')
+    c=deepcopy(candidate);m=deepcopy(mandate);m.pop('topup_policy',None)
+    original=deepcopy((c,m))
+    result=bounded_topup.policy(c,m,manager,operator)
+    if not isinstance(result,dict) or not result or (c,m)!=original:
+        raise ValueError('topup signer adapter mutated authority')
+    return deepcopy(result)
+
+
 def lazy_signer(folder, manager, operator):
     used = False
 

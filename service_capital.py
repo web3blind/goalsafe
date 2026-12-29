@@ -81,7 +81,8 @@ class Capital:
 
     def check(self, candidate, approved, value):
         opening = candidate.get('action') == 'OPEN'
-        if not opening and not capped_recenter.is_call(candidate['calldata']):
+        topping = candidate.get('action') == 'TOPUP'
+        if not opening and not topping and not capped_recenter.is_call(candidate['calldata']):
             return
         data = self.load()
         if value['block'] == data['origin']['block']:
@@ -98,6 +99,27 @@ class Capital:
                 'controlled capital allowance changed')
         require(positions(approved['prior_positions']) == data['positions']
                 and balances(value) == data['balances'], 'controlled capital snapshot changed')
+        if topping:
+            import topup
+
+            plan = topup.decode(candidate, {'positions': approved['prior_positions'],
+                'block': value['block'], 'block_hash': value['block_hash']}, self.manager, self.operator)
+            topup.capital_bound(plan, data['origin']['controlled_usdc_raw'])
+            require(plan.leg==approved['approved_leg'] and candidate['calldata']==approved['calldata']
+                and list(plan.words)==approved['expected_service']['topup_words'],'topup capital calldata mismatch')
+            topup.exposure(plan,value)
+            frozen=deepcopy(value)
+            for s,a in frozen['assets'].items():a['price_usd']=data['prices'][s]
+            for row in frozen['positions']:
+                row['principal_usd']=str(sum(D(n)*D(data['prices'][s])/10**valuation.DECIMALS[s]
+                    for n,s in zip(row['principal_raw'],row['symbols'])))
+            topup.exposure(plan,frozen)
+            after=deepcopy(frozen);after['_prior_positions']=approved['expected_service']['positions']
+            target=next(r for r in after['positions'] if r['salt']==plan.salt)
+            target['sqrt_price_x96']=str(approved['expected_service']['mint_sqrt_price_x96'])
+            for s,a in after['assets'].items():a['free_raw']=str(approved['expected_service']['balances'][valuation.TOKENS[s]])
+            require(portfolio.committed(after)<=D(data['ceiling']),'confirmed capital ceiling')
+            return
         if opening:
             leg=approved['approved_leg']
             rec._approved_allocate(candidate['calldata'],leg,approved['expected_position'])
@@ -130,14 +152,16 @@ class Capital:
 
     def settled(self, digest, approved, rpc, actual_service=None):
         enrolled = self.db.execute("SELECT 1 FROM sqlite_master WHERE name='service_capital'").fetchone()
-        if not enrolled and not capped_recenter.is_call(approved.get('calldata')):
+        if not enrolled and not capped_recenter.is_call(approved.get('calldata')) and approved.get('action')!='TOPUP':
             return
         data = self.load()
         receipt = rpc('eth_getTransactionReceipt', ['0x'+digest])
         proof = self.origin.at(self.manager, self.operator, rec.quantity(receipt['blockNumber']))
         if actual_service is not None:
-            require(proof['confirmed_returns'] and proof['confirmed_returns'][-1].get('actual_service')==actual_service
-                    and actual_service['digest']==digest, 'capital actual witness changed')
+            witnessed = (proof['transitions'][-1].get('actual_service') if approved['action']=='TOPUP'
+                else proof['confirmed_returns'][-1].get('actual_service') if proof['confirmed_returns'] else None)
+            require(witnessed==actual_service and actual_service['digest']==digest,
+                    'capital actual witness changed')
         if data['last_digest'] == digest:
             require(proof == data['origin'], 'capital replay origin mismatch')
             return
@@ -149,6 +173,17 @@ class Capital:
         if proof['transitions'][-1].get('success') is False:
             for key in ('controlled_usdc_raw','principal_basis_raw','positions','balances','confirmed_returns'):
                 require(proof[key]==data['origin'][key], 'revert changed capital '+key)
+            self._save(data,proof,digest)
+            return
+        if approved['action']=='TOPUP':
+            change=proof['transitions'][-1];outcome=change['actual_service']
+            require(proof['controlled_usdc_raw']==data['origin']['controlled_usdc_raw']-outcome['gross_usdc_debit_raw'],
+                'topup gross capital debit mismatch')
+            require(proof['confirmed_returns']==data['origin']['confirmed_returns'],'topup cannot credit returns')
+            basis=deepcopy(data['origin']['principal_basis_raw'])
+            basis[outcome['salt']]+=outcome['minted_usdc_raw']
+            require(proof['principal_basis_raw']==basis and proof['positions']==outcome['positions']
+                and proof['balances']==outcome['balances'],'topup basis/actual witness mismatch')
             self._save(data,proof,digest)
             return
         if approved['action'] in ('CLAIM','OPEN'):

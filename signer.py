@@ -125,8 +125,30 @@ def _fence_move(operation, *transactions):
 
 
 def validate_signing_policy(transaction, *, approved_transaction=None, expected_sender=None,
-                            manager=None, operation=None, bounded_move=None):
-    """Public dual-language check before consuming an adapter or opening keys."""
+                            manager=None, operation=None, bounded_move=None,
+                            action=None, topup=None):
+    """Public dual-language check before consuming an adapter or opening keys.
+
+    TOPUP must carry action='TOPUP', operation='allocate' and the independent
+    bounded_topup.policy certificate. OPEN/legacy policy is never its fallback.
+    Caller must propagate the authenticated action; allocate alone cannot reveal
+    whether an on-chain salt already exists without independently read state.
+    """
+    if action == 'TOPUP' or topup is not None:
+        if action != 'TOPUP' or operation != 'allocate' or topup is None or bounded_move is not None:
+            raise ValueError('TOPUP requires its own bounded signing policy')
+        import bounded_topup
+
+        expected = bounded_topup.validate(transaction, approved_transaction, manager, expected_sender, topup)
+        result = _run(dict(mode='check_topup', transaction=_wire(transaction), action=action,
+                           topup=topup, **_policy(approved_transaction, expected_sender, manager, operation)))
+        if (type(result) is not dict or set(result) != set(expected)
+                or any(type(result[k]) is not type(v) or result[k] != v for k,v in expected.items())):
+            raise ValueError('TOPUP validation receipt mismatch')
+        return result
+    if action is not None and operation not in {'OPEN':('allocate',), 'CLAIM':('claimFees',),
+                                               'RECENTER':('recenter','moveLiquidity')}.get(action, ()):
+        raise ValueError('action/operation mismatch')
     moving = operation == 'moveLiquidity' or any(
         isinstance(t, dict) and isinstance(t.get('data'), str)
         and t['data'][:10].lower() == _MOVE_SELECTOR
@@ -205,9 +227,12 @@ def sign_transaction(
     key_fd,
     passphrase_fd,
     bounded_move=None,
+    action=None,
+    topup=None,
 ):
     validate_signing_policy(transaction, approved_transaction=approved_transaction,
-        expected_sender=expected_sender, manager=manager, operation=operation, bounded_move=bounded_move)
+        expected_sender=expected_sender, manager=manager, operation=operation, bounded_move=bounded_move,
+        action=action, topup=topup)
     if (
         type(key_fd) is not int
         or type(passphrase_fd) is not int
@@ -218,6 +243,10 @@ def sign_transaction(
     policy = _policy(approved_transaction, expected_sender, manager, operation)
     if bounded_move is not None:
         policy["bounded_move"] = bounded_move
+    if action is not None:
+        policy['action'] = action
+    if topup is not None:
+        policy['topup'] = topup
     return _run(
         dict(
             mode="sign",
@@ -231,11 +260,17 @@ def sign_transaction(
 
 
 def validate_signed_transaction(
-    raw_transaction, *, approved_transaction, expected_sender, manager, operation, bounded_move=None
+    raw_transaction, *, approved_transaction, expected_sender, manager, operation, bounded_move=None,
+    action=None, topup=None
 ):
     validate_signing_policy(approved_transaction, approved_transaction=approved_transaction,
-        expected_sender=expected_sender, manager=manager, operation=operation, bounded_move=bounded_move)
+        expected_sender=expected_sender, manager=manager, operation=operation, bounded_move=bounded_move,
+        action=action, topup=topup)
     policy = _policy(approved_transaction, expected_sender, manager, operation)
     if bounded_move is not None:
         policy["bounded_move"] = bounded_move
+    if action is not None:
+        policy['action'] = action
+    if topup is not None:
+        policy['topup'] = topup
     return _run(dict(mode="verify", raw_transaction=raw_transaction, **policy))

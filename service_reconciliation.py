@@ -124,12 +124,18 @@ def verify(
     outcome = deepcopy(approved["expected_service"])
     if not 1 <= len(prior) == len(outcome["positions"]) <= 2:
         raise ValueError("complete serviced portfolio required")
-    salt = "0x" + approved["calldata"][10:74]
+    salt = (approved['allocation_display']['salt'] if approved['action']=='TOPUP'
+            else "0x" + approved["calldata"][10:74])
     old_target = next(r for r in prior if r["salt"] == salt)
 
     actual_service = []
 
     def check(snapshot, delta, receipt, head, parent):
+        if approved['action']=='TOPUP':
+            import topup_settlement
+
+            actual_service.append(topup_settlement.reconstruct(approved,receipt,manager,head,parent,rpc,snapshot))
+            return
         import capped_recenter
         if capped_recenter.is_call(calldata):
             import capped_settlement

@@ -206,8 +206,19 @@ class Chain:
         self.add_log(r,inventory.POOL_MANAGER,ts,encoded(row['tick_lower'],row['tick_upper'],-int(row['liquidity']),7))
         self.add_log(r,inventory.POOL_MANAGER,[swap,row['pool_id'],topic(MANAGER)],encoded(2*10**14,-1_000_000,sqrt,10**18,-200340,500))
         self.add_log(r,inventory.POOL_MANAGER,ts,encoded(new['tick_lower'],new['tick_upper'],int(new['liquidity']),7))
+        native_before=outcome['balances_before'][oc.ZERO]
+        native_after=after[oc.ZERO]
+        if native_after>native_before:
+            # Pinned BaseLPManager receive/fixEtherBalance are mandatory local
+            # witnesses; the older fixture predates that canonical verifier.
+            self.add_log(r,MANAGER,['0x'+oc.digest(b'EtherReceived(uint256,uint256,address)'),
+                encoded(native_after),encoded(native_after-native_before),topic(inventory.POOL_MANAGER)],'0x')
         net=after[rec.USDC]-self.balance(rec.USDC,400)
         self.add_log(r,rec.USDC,[origin.TRANSFER,topic(inventory.POOL_MANAGER) if net>0 else topic(MANAGER),topic(MANAGER) if net>0 else topic(inventory.POOL_MANAGER)],encoded(abs(net)))
+        self.add_log(r,MANAGER,['0x'+oc.digest(b'LiquidityMoved(bytes32,bytes32,uint128)'),row['salt'],row['salt']],encoded(int(row['liquidity'])))
+        if native_after>native_before:
+            self.add_log(r,MANAGER,['0x'+oc.digest(b'EtherBalanceChanged(uint256,uint256,uint256,address)'),
+                encoded(native_before),encoded(native_after),encoded(0)],topic(OPERATOR))
         self.record(2,r,m,data,0)
         return candidate,m,inv,value
 

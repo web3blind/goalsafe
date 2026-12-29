@@ -33,6 +33,13 @@ def representative(options, *, limit=12):
             facts[o['index']] = {'cost': cost, 'net': net, 'direction': 'CLAIM'}
             buckets.setdefault((pair, 'CLAIM'), []).append(o)
             continue
+        if action == 'TOPUP':
+            economic = o['economics']
+            increment = economic.get('incremental_forecast_usd')
+            net = None if increment is None else number(increment) - cost
+            facts[o['index']] = {'cost': cost, 'net': net, 'direction': 'TOPUP'}
+            buckets.setdefault((pair, 'TOPUP'), []).append(o)
+            continue
         if action != 'RECENTER':
             raise ValueError('menu unsupported action')
         size = o['size']
@@ -57,7 +64,9 @@ def representative(options, *, limit=12):
         for direction, goal in (('decrease', OBJECTIVES[0]), ('increase', OBJECTIVES[-1])):
             rows = buckets.get((pair, direction), [])
             if not rows:
-                raise ValueError('menu missing pair/direction')
+                if any(o['action'] == 'RECENTER' and o['market']['pair'] == pair for o in options):
+                    raise ValueError('menu missing pair/direction')
+                continue
             # Nearest allocation objective first, then best known forecast net,
             # upper cost and source index. Never compare unknown as a zero return.
             best = min(rows, key=lambda o: (
@@ -67,6 +76,12 @@ def representative(options, *, limit=12):
                 facts[o['index']]['cost'], o['index']))
             selected[best['index']] = best
             roles[best['index']] = f'{pair}:{direction}:weight={goal}'
+        topups = buckets.get((pair, 'TOPUP'), [])
+        if topups:
+            best = min(topups, key=lambda o: (facts[o['index']]['net'] is None,
+                -(facts[o['index']]['net'] or D(0)), facts[o['index']]['cost'], o['index']))
+            selected[best['index']] = best
+            roles[best['index']] = f'{pair}:TOPUP-incremental-comparator'
         claims = buckets.get((pair, 'CLAIM'), [])
         if claims:
             best = max(claims, key=lambda o: (facts[o['index']]['net'], -o['index']))

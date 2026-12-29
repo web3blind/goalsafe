@@ -206,7 +206,7 @@ def _observations(h, now):
     option = h.get("_service_option")
     if option is not None:
         action, salt = option
-        if action not in {"CLAIM", "RECENTER"} or salt not in h["positions"]:
+        if action not in {"CLAIM", "RECENTER", "TOPUP"} or salt not in h["positions"]:
             raise ValueError("invalid_service_option")
         observations = [o for o in observations if o.salt == salt]
         if action == "CLAIM":
@@ -214,7 +214,7 @@ def _observations(h, now):
     return observations
 
 
-def options(manager, operator, *, now, history, read=None, head=None) -> list:
+def options(manager, operator, *, now, history, read=None, head=None, diagnostics=None) -> list:
     """All independently proposed CLAIM/RECENTER alternatives, never authority.
 
     CLAIM and no-swap RECENTER remain alternatives. With an explicit pinned
@@ -259,6 +259,12 @@ def options(manager, operator, *, now, history, read=None, head=None) -> list:
             if callable(function):
                 setattr(scoped_read, name, memoized(function))
         read = scoped_read
+        import topup
+
+        additions, reasons = topup.options(manager, operator, now=now, history=history, read=read, head=head)
+        candidates.extend(additions)
+        if diagnostics is not None:
+            diagnostics.extend(reasons)
 
         value = history['valuation']
         total = min(rebalance.TOTAL_CAP, D(value['principal_usd']))

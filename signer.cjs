@@ -218,6 +218,90 @@ function boundedPolicy(policy) {
     receipt:{calldata_hash:i.calldata_hash, expires_at:i.expires_at,
       block_hash:s.block_hash, validation:b.version}};
 }
+// TOPUP is an action-specific policy: never route it through OPEN validation.
+function topupPolicy(policy) {
+  const extra = policy.mode === 'sign' ? ['key_fd','passphrase_fd','transaction']
+    : policy.mode === 'verify' ? ['raw_transaction'] : ['transaction'];
+  exact(policy,['mode','approved','expected_sender','manager','operation','action','topup',...extra]);
+  requireThat(['sign','verify','check_topup'].includes(policy.mode)
+    && policy.action === 'TOPUP' && policy.operation === 'allocate');
+  const b = policy.topup;
+  exact(b,['version','manager','operator','implementation','manager_code','block_number',
+    'block_hash','block_timestamp','now','expires_at','pool','position','price0_e18',
+    'price1_e18','confirmed_usdc_raw','free_usdc_raw','old_usd_e18','sibling_usd_e18',
+    'max_gas','max_fee','max_priority','costs','calldata']);
+  requireThat(b.version === 'goalsafe_bounded_topup_v1');
+  requireThat(fixed(b.manager,20) === policy.manager && address(b.manager) !== implementation
+    && fixed(b.operator,20) === policy.expected_sender);
+  address(b.operator); address(b.manager);
+  requireThat(b.implementation === implementation && b.manager_code ===
+    '0x363d3d373d3d3d363d73'+implementation.slice(2)+'5af43d82803e903d91602b57fd5bf3');
+  requireThat(quantity(b.block_number,64)>0n && BigInt(fixed(b.block_hash,32))>0n);
+  const stamp=quantity(b.block_timestamp,64), now=quantity(b.now,64), expiry=quantity(b.expires_at,64);
+  requireThat(stamp>0n && stamp<=now && now<=stamp+120n && expiry>now && expiry-now<=60n);
+  const p=b.pool, pos=b.position;
+  exact(p,['currency0','currency1','fee','tick_spacing','hooks']);
+  exact(pos,['salt','pool_id','tick_lower','tick_upper','liquidity','opened_at']);
+  const a=fixed(p.currency0,20), c=fixed(p.currency1,20);
+  requireThat(((a===zero && c===usdc)||(a===usdc && c===btc)) && p.hooks===zero);
+  const fee=quantity(p.fee,24), spacing=quantity(p.tick_spacing,15);
+  requireThat(fee<=1000000n && spacing>0n);
+  const pool='0x'+[BigInt(a),BigInt(c),fee,spacing,0n].map(uintWord).join('');
+  requireThat(fixed(pos.pool_id,32)===keccak256(pool) && BigInt(fixed(pos.salt,32))>0n);
+  const oldL=quantity(pos.liquidity,128), opened=quantity(pos.opened_at,64);
+  requireThat(oldL>0n && opened>0n && opened<=stamp
+    && Number.isSafeInteger(pos.tick_lower) && Number.isSafeInteger(pos.tick_upper));
+  const data=calldata(b.calldata,'allocate');
+  requireThat(data===b.calldata && data.length===10+13*64);
+  const args=new Interface([signatures.allocate]).decodeFunctionData('allocate',data);
+  requireThat(args[0].length===1);
+  const w=args[0][0];
+  requireThat(w[0]===pos.pool_id && w[1]===pos.salt && w[2]===BigInt(pos.tick_lower)
+    && w[3]===BigInt(pos.tick_upper) && w[2]%spacing===0n && w[3]%spacing===0n);
+  requireThat(w[5]>0n && w[5]<(1n<<127n) && w[7]>0n && w[7]<(1n<<127n)
+    && w[6]>4295128739n && w[6]<1461446703485210103287273052203988822378723970342n
+    && w[8]>0n && w[8]<(1n<<127n) && w[9]>0n && w[9]<(1n<<127n)
+    && w[10]>0n && w[10]<(1n<<127n) && oldL+w[10]<(1n<<128n));
+  const source=w[4]?0:1, out=1-source;
+  requireThat([a,c][source]===usdc && w[8+out]<=w[7]);
+  const gross=w[5]+w[8+source];
+  requireThat(gross<=quantity(b.confirmed_usdc_raw,256) && gross<=quantity(b.free_usdc_raw,256));
+  const decimals=a===zero?[18n,6n]:[6n,8n];
+  const prices=[quantity(b.price0_e18,256),quantity(b.price1_e18,256)];
+  requireThat(prices.every(n=>n>0n));
+  const ceil=(x,y)=>(x+y-1n)/y;
+  requireThat(w[7]>=ceil(w[5]*prices[source]*999n*10n**decimals[out],
+    1000n*prices[out]*10n**decimals[source]));
+  const increment=[w[8],w[9]].reduce((sum,n,k)=>sum+ceil(n*prices[k],10n**decimals[k]),0n);
+  const old=quantity(b.old_usd_e18,256), sibling=quantity(b.sibling_usd_e18,256);
+  const stableDebit=ceil(gross*prices[source],10n**decimals[source]);
+  const incrementalBound=increment>stableDebit?increment:stableDebit;
+  requireThat(old>0n && old+incrementalBound<=40n*10n**18n
+    && old+sibling+incrementalBound<=50n*10n**18n);
+  function envelope(tx) {
+    const v=validate(tx,policy);
+    requireThat(tx.data===data && tx.to===b.manager
+      && v.gasLimit<=quantity(b.max_gas,64) && v.maxFeePerGas<=quantity(b.max_fee,256)
+      && v.maxPriorityFeePerGas<=quantity(b.max_priority,256));
+    return v;
+  }
+  const approved=envelope(policy.approved), transaction=envelope(policy.transaction??policy.approved);
+  same(transaction,approved);
+  exact(b.costs,['network_budget_wei','l1_upper_wei','operator_upper_wei','eth_usd_e8',
+    'remaining_budget_wei','all_in_limit_e18','observed_loss_e18']);
+  const n=Object.fromEntries(Object.entries(b.costs).map(([k,v])=>[k,quantity(v,256)]));
+  const network=n.network_budget_wei;
+  requireThat(n.l1_upper_wei>0n && n.eth_usd_e8>0n
+    && approved.gasLimit*approved.maxFeePerGas+2n*(n.l1_upper_wei+n.operator_upper_wei)<=network
+    && network>0n && network<=n.remaining_budget_wei && n.remaining_budget_wei<=10n**15n
+    && network*n.eth_usd_e8<=10n**24n);
+  const dust=prices.reduce((sum,p,k)=>sum+ceil(p,10n**decimals[k]),0n);
+  const worst=ceil(w[5]*prices[source],10n**decimals[source])-w[7]*prices[out]/10n**decimals[out]+dust;
+  const loss=worst>n.observed_loss_e18?worst:n.observed_loss_e18;
+  requireThat(ceil(network*n.eth_usd_e8,10n**8n)+loss<=n.all_in_limit_e18);
+  return {approved,transaction,receipt:{validation:b.version,calldata_hash:keccak256(data),
+    block_hash:b.block_hash,expires_at:b.expires_at}};
+}
 function same(actual, expected) {
   for (const field of fields) {
     if (field === 'accessList') requireThat(actual[field]?.length === 0);
@@ -260,8 +344,17 @@ async function main(policy) {
     return result;
   }
   const moving = policy.operation === 'moveLiquidity' || isMove(policy.approved) || isMove(policy.transaction);
+  if (Object.hasOwn(policy,'action') && policy.action !== 'TOPUP') {
+    const allowed={OPEN:['allocate'],CLAIM:['claimFees'],RECENTER:['recenter','moveLiquidity']};
+    requireThat(Object.hasOwn(allowed,policy.action) && allowed[policy.action].includes(policy.operation));
+  }
   let approved, tx;
-  if (moving) {
+  if (policy.action === 'TOPUP' || Object.hasOwn(policy,'topup')) {
+    const bounded=topupPolicy(policy);
+    approved=bounded.approved;
+    tx=bounded.transaction;
+    if (policy.mode==='check_topup') return bounded.receipt;
+  } else if (moving) {
     if (!policy.bounded_move) throw new Error(inclusionBlocker);
     const bounded = boundedPolicy(policy);
     approved = bounded.approved;

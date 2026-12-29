@@ -168,6 +168,10 @@ def snapshot(rpc, read, manager, operator, head):
 def decode(candidate, inv, manager, operator):
     # Legacy remints cannot enforce maxima; only the capped ABI enters analysis.
     data = candidate.get('calldata')
+    if candidate.get('action') == 'TOPUP':
+        import topup
+
+        return topup.decode(candidate, inv, manager, operator)
     import capped_recenter
 
     if capped_recenter.is_call(data):
@@ -527,6 +531,12 @@ def check_factory(*, rpc, risk_report_provider, service_evidence):
             read = controller._planner(rpc)
             inv, value = snapshot(rpc, read, manager, operator, head)
             plan = decode(candidate, inv, manager, operator)
+            if candidate['action'] == 'TOPUP':
+                import topup_mandate
+
+                return topup_mandate.check(candidate,manager=manager,operator=operator,now=now,
+                    history=history,rpc=rpc,read=read,head=head,inv=inv,value=value,plan=plan,
+                    risk_provider=risk_report_provider,evidence_provider=service_evidence,risk_cache=risk_cache)
             # Fresh public risk remains a shared fail-closed prerequisite before
             # expensive replay. _risk revalidates the original report on every
             # use and reacquires on expiry or raw-report change.
@@ -627,6 +637,11 @@ def check_factory(*, rpc, risk_report_provider, service_evidence):
 def recheck(*, rpc, read, manager, operator, head, candidate, approved, provider, now):
     """Fixed approved call at one refreshed pin; never replan or chase a block."""
     with localcontext(Context(prec=200)):
+        if candidate.get('action') == 'TOPUP':
+            import topup_mandate
+
+            return topup_mandate.recheck(rpc=rpc,read=read,manager=manager,operator=operator,
+                head=head,candidate=candidate,approved=approved,provider=provider,now=now)
         inv, value = snapshot(rpc, read, manager, operator, head)
         rec._unchanged_positions(approved["prior_positions"], inv["positions"])
         plan = decode(candidate, inv, manager, operator)
@@ -676,6 +691,13 @@ def recheck(*, rpc, read, manager, operator, head, candidate, approved, provider
 def execution_cost(approved, value, gas_usd):
     """Use the real signed envelope ceiling, never only its estimated gas use."""
     expected = approved["expected_service"]
+    if approved.get('action') == 'TOPUP':
+        import recenter_swap
+
+        w=expected['topup_words']
+        row=next(r for r in approved['prior_positions'] if int(r['salt'],16)==w[1])
+        return recenter_swap.cost_bound(w[5],w[7],(row['currency0'],row['currency1']),
+            value,gas_usd,D(expected['loss_usd']))
     if expected.get("swap_params"):
         import recenter_swap
 
